@@ -1,26 +1,22 @@
 package cluster
 
 import (
-	"hash/fnv"
-	"sort"
-    "strconv"
 	"dist-cache/node"
+	"hash/fnv"
 	"log/slog"
+	"sort"
+	"strconv"
 )
 
-
 type RingNode struct {
-
 	Hash uint32
 
 	Node *node.Node
 
 	VirtualID int
-
 }
 
 type HashRing struct {
-
 	nodes []RingNode
 
 	virtualNodes int
@@ -29,8 +25,8 @@ type HashRing struct {
 func NewHashRing() *HashRing {
 
 	return &HashRing{
-		nodes: make([]RingNode,0),
-		virtualNodes:100,
+		nodes:        make([]RingNode, 0),
+		virtualNodes: 100,
 	}
 }
 
@@ -38,51 +34,44 @@ func hashKey(
 	key string,
 ) uint32 {
 
-
 	h := fnv.New32a()
-
 
 	h.Write(
 		[]byte(key),
 	)
-
 
 	return h.Sum32()
 }
 
 func (r *HashRing) AddNode(
 	n *node.Node,
-){
+) {
 
-	for i:=0;i<r.virtualNodes;i++ {
-
+	for i := 0; i < r.virtualNodes; i++ {
 
 		key :=
 			n.ID +
-			"-" +
-			strconv.Itoa(i)
-
+				"-" +
+				strconv.Itoa(i)
 
 		hash :=
 			hashKey(key)
 
-
 		r.nodes = append(
 			r.nodes,
 			RingNode{
-				Hash:hash,
-				Node:n,
-				VirtualID:i,
+				Hash:      hash,
+				Node:      n,
+				VirtualID: i,
 			},
 		)
 	}
 
-
 	sort.Slice(
 		r.nodes,
-		func(i,j int) bool {
+		func(i, j int) bool {
 			return r.nodes[i].Hash <
-			       r.nodes[j].Hash
+				r.nodes[j].Hash
 		},
 	)
 }
@@ -92,17 +81,14 @@ func (r *HashRing) GetNodes(
 	count int,
 ) []*node.Node {
 
-
 	hash := hashKey(key)
-
 
 	start := -1
 
-
-	for i,n := range r.nodes {
+	for i, n := range r.nodes {
 
 		if hash <= n.Hash {
-			start=i
+			start = i
 			break
 		}
 	}
@@ -111,8 +97,7 @@ func (r *HashRing) GetNodes(
 		start = 0
 	}
 
-
-	result := make([]*node.Node,0)
+	result := make([]*node.Node, 0)
 
 	seen := map[string]bool{}
 
@@ -122,16 +107,13 @@ func (r *HashRing) GetNodes(
 		slog.Int("hash", int(hash)),
 	)
 
-	for i:=0; len(result)<count; i++ {
-
+	for i := 0; i < len(r.nodes) && len(result) < count; i++ {
 
 		index :=
-			(start+i)%len(r.nodes)
-
+			(start + i) % len(r.nodes)
 
 		n :=
 			r.nodes[index].Node
-
 
 		if !seen[n.ID] {
 
@@ -140,7 +122,7 @@ func (r *HashRing) GetNodes(
 				n,
 			)
 
-			seen[n.ID]=true
+			seen[n.ID] = true
 		}
 	}
 
@@ -153,19 +135,16 @@ func (r *HashRing) GetNodes(
 	return result
 }
 
-
 func (r *HashRing) GetRingOrder(key string) []*node.Node {
 
 	hash := hashKey(key)
 
-
 	start := -1
 
-
-	for i,n := range r.nodes {
+	for i, n := range r.nodes {
 
 		if hash <= n.Hash {
-			start=i
+			start = i
 			break
 		}
 	}
@@ -174,8 +153,7 @@ func (r *HashRing) GetRingOrder(key string) []*node.Node {
 		start = 0
 	}
 
-
-	result := make([]*node.Node,0)
+	result := make([]*node.Node, 0)
 
 	seen := map[string]bool{}
 
@@ -185,15 +163,14 @@ func (r *HashRing) GetRingOrder(key string) []*node.Node {
 		slog.Int("hash", int(hash)),
 	)
 
-
-	for i:=0; i<len(r.nodes); i++ {
+	for i := 0; i < len(r.nodes); i++ {
 
 		index :=
-			(start+i)%len(r.nodes)
-		
+			(start + i) % len(r.nodes)
+
 		n :=
 			r.nodes[index].Node
-		
+
 		if !seen[n.ID] {
 
 			result = append(
@@ -201,9 +178,9 @@ func (r *HashRing) GetRingOrder(key string) []*node.Node {
 				n,
 			)
 
-			seen[n.ID]=true
+			seen[n.ID] = true
 		}
-		
+
 	}
 
 	slog.Info(
@@ -211,8 +188,7 @@ func (r *HashRing) GetRingOrder(key string) []*node.Node {
 		slog.String("key", key),
 		slog.Any("nodes", result),
 	)
-	
-	return result
 
+	return result
 
 }

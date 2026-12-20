@@ -2,12 +2,16 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
-	
+	"syscall"
+	"time"
+
 	"dist-cache/cluster"
 	"dist-cache/node"
 	"dist-cache/router"
@@ -31,10 +35,8 @@ func main() {
 		slog.Info("No .env file found")
 	}
 
-	ctx, cancel := context.WithCancel(
-		context.Background(),
-	)
-	defer cancel()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	routerPort := getEnv(
 		"ROUTER_PORT",
@@ -60,10 +62,9 @@ func main() {
 			i+1,
 		)
 
-		n := node.NewNode(
-			ctx,
+		n := node.NewRemoteNode(
 			id,
-			address,
+			strings.TrimSpace(address),
 		)
 
 		cl.AddNode(n)
@@ -73,26 +74,49 @@ func main() {
 
 	rt := router.NewRouter(cl)
 
-	http.HandleFunc(
+	mux := http.NewServeMux()
+	mux.HandleFunc(
 		"/cache",
 		rt.CacheHandler,
 	)
+
+	srv := &http.Server{
+		Addr:              ":" + routerPort,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.ListenAndServe()
+	}()
 
 	slog.Info(
 		"router started",
 		slog.String("port", routerPort),
 	)
 
-	if err := http.ListenAndServe(
-		":"+routerPort,
-		nil,
-	); err != nil {
-
-		slog.Error(
-			"router stopped",
-			slog.Any("error", err),
-		)
-
-		os.Exit(1)
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error(
+				"router stopped",
+				slog.Any("error", err),
+			)
+			os.Exit(1)
+		}
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			slog.Error(
+				"router shutdown failed",
+				slog.Any("error", err),
+			)
+			os.Exit(1)
+		}
 	}
 }

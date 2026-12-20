@@ -2,22 +2,21 @@ package node
 
 import (
 	"context"
-	"encoding/json"
-	"net/http"
-	"time"
-	"fmt"
 	"dist-cache/cache"
+	"encoding/json"
+	"errors"
 	"log/slog"
+	"net/http"
+	"sync/atomic"
+	"time"
 )
 
-
 type Node struct {
-	ID string
+	ID      string
 	Address string
-	Cache *cache.Cache
-	healthy bool
+	Cache   *cache.Cache
+	healthy atomic.Bool
 }
-
 
 type SetRequest struct {
 	Key     string `json:"key"`
@@ -25,7 +24,6 @@ type SetRequest struct {
 	TTL     int    `json:"ttl"`
 	Version int64  `json:"version"`
 }
-
 
 func NewNode(
 	ctx context.Context,
@@ -40,24 +38,32 @@ func NewNode(
 		1*time.Minute,
 	)
 
-
-	return &Node{
-		ID:id,
-		Address:address,
-		Cache:c,
-		healthy:true,
+	n := &Node{
+		ID:      id,
+		Address: address,
+		Cache:   c,
 	}
+	n.healthy.Store(true)
+	return n
 }
 
-
+// NewRemoteNode creates a lightweight node descriptor for the router. It does
+// not allocate a local cache or start cleanup goroutines.
+func NewRemoteNode(id, address string) *Node {
+	n := &Node{
+		ID:      id,
+		Address: address,
+	}
+	n.healthy.Store(true)
+	return n
+}
 
 func (n *Node) handleCache(
 	w http.ResponseWriter,
 	r *http.Request,
-){
+) {
 
 	switch r.Method {
-
 
 	case http.MethodGet:
 
@@ -65,7 +71,6 @@ func (n *Node) handleCache(
 			w,
 			r,
 		)
-
 
 	case http.MethodPost:
 
@@ -75,7 +80,7 @@ func (n *Node) handleCache(
 		)
 
 	case http.MethodDelete:
-    	n.write(w, r)
+		n.write(w, r)
 
 	default:
 
@@ -88,56 +93,50 @@ func (n *Node) handleCache(
 
 }
 
-
 func (n *Node) get(
 	w http.ResponseWriter,
 	r *http.Request,
-){
+) {
 
 	key := r.URL.Query().Get("key")
 
-
 	value, ok := n.Cache.Get(key)
 
-	fmt.Println(
-		"get request for key:",
-		key,
-		"value:",
-		value.Value,
-		"version:",
-		value.Version,
-		"found:",
-		ok,
-	)
-
 	if !ok {
-
-		http.NotFound(
-			w,
-			r,
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(
+			map[string]interface{}{
+				"found": false,
+			},
 		)
-
 		return
 	}
 
+	var expireAt int64
+	if !value.Expiry.IsZero() {
+		expireAt = value.Expiry.UnixMilli()
+	}
 
+	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(
 		map[string]interface{}{
-			"value":   value.Value,
-			"version": value.Version,
-			"deleted": value.Deleted,
+			"found":     true,
+			"value":     value.Value,
+			"version":   value.Version,
+			"deleted":   value.Deleted,
+			"expire_at": expireAt,
 		},
 	)
 }
 
-
-
 type WriteRequest struct {
-    Key     string `json:"key"`
-    Value   string `json:"value,omitempty"`
-    TTL     int    `json:"ttl,omitempty"`
-    Version int64  `json:"version"`
-    Deleted bool   `json:"deleted"`
+	Key      string `json:"key"`
+	Value    string `json:"value,omitempty"`
+	TTL      int    `json:"ttl,omitempty"`
+	Version  int64  `json:"version"`
+	Deleted  bool   `json:"deleted"`
+	ExpireAt int64  `json:"expire_at,omitempty"`
 }
 
 func (n *Node) write(
@@ -160,6 +159,15 @@ func (n *Node) write(
 
 		n.Cache.Delete(
 			req.Key,
+			req.Version,
+		)
+
+	} else if req.ExpireAt > 0 {
+
+		n.Cache.SetWithExpiry(
+			req.Key,
+			req.Value,
+			time.UnixMilli(req.ExpireAt),
 			req.Version,
 		)
 
@@ -187,15 +195,12 @@ func (n *Node) write(
 
 // 	key := r.URL.Query().Get("key")
 
-
 // 	n.Cache.Delete(key)
-
 
 // 	w.WriteHeader(
 // 		http.StatusNoContent,
 // 	)
 // }
-
 
 func (n *Node) health(
 	w http.ResponseWriter,
@@ -211,12 +216,26 @@ func (n *Node) health(
 	)
 }
 
-func (n *Node) Start() error {
+func (n *Node) Start(ctx context.Context) error {
 
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/cache", n.handleCache)
 	mux.HandleFunc("/health", n.health)
+
+	srv := &http.Server{
+		Addr:              n.Address,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.ListenAndServe()
+	}()
 
 	slog.Info(
 		"node started",
@@ -224,15 +243,25 @@ func (n *Node) Start() error {
 		slog.String("address", n.Address),
 	)
 
-	return http.ListenAndServe(
-		n.Address,
-		mux,
-	)
+	select {
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			return err
+		}
+		return nil
+	}
 }
 
 func (n *Node) SetHealthy(v bool) {
-    n.healthy = v
+	n.healthy.Store(v)
 }
 func (n *Node) IsHealthy() bool {
-	return n.healthy
+	return n.healthy.Load()
 }

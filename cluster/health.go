@@ -2,19 +2,19 @@ package cluster
 
 import (
 	"context"
+	"dist-cache/node"
 	"fmt"
 	"net/http"
 	"time"
-	"dist-cache/node"
 )
 
 type HealthChecker struct {
-    timeout time.Duration
-    client  *http.Client
+	timeout time.Duration
+	client  *http.Client
 }
 
 func NewHealthChecker(
-    timeout time.Duration,
+	timeout time.Duration,
 ) *HealthChecker {
 	return &HealthChecker{
 		timeout: timeout,
@@ -23,25 +23,28 @@ func NewHealthChecker(
 }
 
 func (hc *HealthChecker) CheckHealth(
-    nodes []*node.Node,
+	ctx context.Context,
+	nodes []*node.Node,
 ) {
-    for _, n := range nodes {
-        hc.checkNodeHealth(n)
-    }
+	for _, n := range nodes {
+		hc.checkNodeHealth(ctx, n)
+	}
 }
 
-func (hc *HealthChecker) checkNodeHealth(n *node.Node) {
-	ctx, cancel := context.WithTimeout(context.Background(), hc.timeout)
+func (hc *HealthChecker) checkNodeHealth(parentCtx context.Context, n *node.Node) {
+	ctx, cancel := context.WithTimeout(parentCtx, hc.timeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+n.Address+"/health", nil)
 	if err != nil {
+		n.SetHealthy(false)
 		fmt.Printf("Error creating request for node %s: %v\n", n.Address, err)
 		return
 	}
 
 	resp, err := hc.client.Do(req)
 	if err != nil {
+		n.SetHealthy(false)
 		fmt.Printf("Node %s is unhealthy: %v\n", n.Address, err)
 		return
 	}
@@ -56,27 +59,26 @@ func (hc *HealthChecker) checkNodeHealth(n *node.Node) {
 	}
 }
 
-
 func (hc *HealthChecker) Start(
-    ctx context.Context,
-    interval time.Duration,
-    nodes []*node.Node,
+	ctx context.Context,
+	interval time.Duration,
+	nodes []*node.Node,
 ) {
 
-    ticker := time.NewTicker(interval)
-    defer ticker.Stop()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
 
-    for {
+	for {
 
-        select {
+		select {
 
-        case <-ticker.C:
+		case <-ticker.C:
 
-            hc.CheckHealth(nodes)
+			hc.CheckHealth(ctx, nodes)
 
-        case <-ctx.Done():
+		case <-ctx.Done():
 
-            return
-        }
-    }
+			return
+		}
+	}
 }

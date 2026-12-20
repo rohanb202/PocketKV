@@ -1,28 +1,29 @@
 package router
 
 import (
+	"context"
 	"dist-cache/node"
 	"encoding/json"
-	"context"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"time"
-	"log/slog"
-	"fmt"
-
 )
+
 type ReadResult struct {
-	Node    *node.Node
-    Found   bool
-    Value   string
-    Version int64
-    Err     error
-	Deleted bool
+	Node     *node.Node
+	Found    bool
+	Value    string
+	Version  int64
+	ExpireAt int64
+	Err      error
+	Deleted  bool
 }
 
 func (rt *Router) getValue(
 	w http.ResponseWriter,
 	r *http.Request,
-) {  
+) {
 
 	key := r.URL.Query().Get("key")
 
@@ -71,10 +72,20 @@ func (rt *Router) getValue(
 
 			defer resp.Body.Close()
 
+			if resp.StatusCode == http.StatusNotFound {
+
+				select {
+				case resultChan <- ReadResult{Found: false, Node: node}:
+				case <-ctx.Done():
+				}
+
+				return
+			}
+
 			if resp.StatusCode != http.StatusOK {
 
 				select {
-				case resultChan <- ReadResult{Found: false}:
+				case resultChan <- ReadResult{Err: fmt.Errorf("node %s returned status %d", node.ID, resp.StatusCode), Node: node}:
 				case <-ctx.Done():
 				}
 
@@ -82,15 +93,16 @@ func (rt *Router) getValue(
 			}
 
 			var data struct {
-				Value   string `json:"value"`
-				Version int64  `json:"version"`
-				Deleted bool   `json:"deleted"`
+				Value    string `json:"value"`
+				Version  int64  `json:"version"`
+				Deleted  bool   `json:"deleted"`
+				ExpireAt int64  `json:"expire_at"`
 			}
 
 			if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
 
 				select {
-				case resultChan <- ReadResult{Err: err}:
+				case resultChan <- ReadResult{Err: err, Node: node}:
 				case <-ctx.Done():
 				}
 
@@ -100,11 +112,12 @@ func (rt *Router) getValue(
 			select {
 
 			case resultChan <- ReadResult{
-				Found:   true,
-				Value:   data.Value,
-				Version: data.Version,
-				Deleted: data.Deleted,
-				Node:    node,
+				Found:    true,
+				Value:    data.Value,
+				Version:  data.Version,
+				Deleted:  data.Deleted,
+				ExpireAt: data.ExpireAt,
+				Node:     node,
 			}:
 
 			case <-ctx.Done():
@@ -113,15 +126,15 @@ func (rt *Router) getValue(
 		}(n)
 	}
 
-	success := make([]ReadResult, 0, readQuorum)
+	results := make([]ReadResult, 0, len(nodes))
 	failure := 0
 
 	for i := 0; i < len(nodes); i++ {
 
 		result := <-resultChan
 
-		if result.Err != nil || !result.Found {
-			failure=failure+1
+		if result.Err != nil {
+			failure = failure + 1
 			if failure > len(nodes)-readQuorum {
 				http.Error(
 					w,
@@ -130,21 +143,22 @@ func (rt *Router) getValue(
 				)
 				return
 			}
-		} else {
-			success = append(success, result)
-
-			if len(success) >= readQuorum {
-
-				// Stop all remaining requests
-				cancel()
-
-				break
-			}
+			continue
 		}
-		
+
+		// A 404 is a valid replica response (missing key), not a failure.
+		results = append(results, result)
+
+		if len(results) >= readQuorum {
+
+			// Stop waiting for remaining requests once quorum is reached.
+			cancel()
+
+			break
+		}
 	}
 
-	if len(success) < readQuorum {
+	if len(results) < readQuorum {
 
 		http.Error(
 			w,
@@ -155,27 +169,28 @@ func (rt *Router) getValue(
 		return
 	}
 
-	latest := success[0]
+	latest := results[0]
 
-	for _, r := range success {
-
-		if r.Version > latest.Version {
+	for _, r := range results[1:] {
+		if r.Version > latest.Version ||
+			(r.Version == latest.Version && r.Deleted && !latest.Deleted) {
 			latest = r
 		}
 	}
 
+	if latest.Version > 0 && (latest.Found || latest.Deleted) {
+		for _, replica := range results {
 
-	for _, replica := range success {
+			if replica.Version < latest.Version {
 
-		if replica.Version < latest.Version {
-
-			go repairReplica(context.Background(), replica.Node, WriteRequest{
-				Key:     key,
-				Value:   latest.Value,
-				Version: latest.Version,
-				Deleted: latest.Deleted,
-				
-			})
+				go repairReplica(context.Background(), replica.Node, WriteRequest{
+					Key:      key,
+					Value:    latest.Value,
+					Version:  latest.Version,
+					Deleted:  latest.Deleted,
+					ExpireAt: latest.ExpireAt,
+				})
+			}
 		}
 	}
 
@@ -184,7 +199,7 @@ func (rt *Router) getValue(
 		"application/json",
 	)
 
-	if latest.Deleted {
+	if !latest.Found || latest.Deleted {
 		http.Error(
 			w,
 			"key not found",
@@ -194,12 +209,9 @@ func (rt *Router) getValue(
 	}
 
 	slog.Info(
-		"get request for key:",
-		key,
-		"value:",
-		latest.Value,
-		"version:",
-		latest.Version,
+		"get request for key",
+		slog.String("key", key),
+		slog.Int64("version", latest.Version),
 	)
 
 	json.NewEncoder(w).Encode(
@@ -209,7 +221,6 @@ func (rt *Router) getValue(
 		},
 	)
 }
-
 
 func repairReplica(
 	ctx context.Context,
@@ -237,14 +248,13 @@ func repairReplica(
 	defer resp.Body.Close()
 }
 
-
-
 type WriteRequest struct {
-    Key     string `json:"key"`
-    Value   string `json:"value,omitempty"`
-    TTL     int    `json:"ttl,omitempty"`
-    Version int64  `json:"version"`
-    Deleted bool   `json:"deleted"`
+	Key      string `json:"key"`
+	Value    string `json:"value,omitempty"`
+	TTL      int    `json:"ttl,omitempty"`
+	Version  int64  `json:"version"`
+	Deleted  bool   `json:"deleted"`
+	ExpireAt int64  `json:"expire_at,omitempty"`
 }
 
 func (rt *Router) replicateWrite(
@@ -336,7 +346,6 @@ func (rt *Router) replicateWrite(
 	return success, fmt.Errorf("write quorum not reached")
 }
 
-
 func (rt *Router) setValue(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -349,8 +358,11 @@ func (rt *Router) setValue(
 		return
 	}
 
-	req.Version = time.Now().UnixNano()
+	req.Version = rt.nextVersion()
 	req.Deleted = false
+	if req.TTL > 0 {
+		req.ExpireAt = time.Now().Add(time.Duration(req.TTL) * time.Second).UnixMilli()
+	}
 
 	success, err := rt.replicateWrite(r.Context(), req)
 
@@ -371,7 +383,6 @@ func (rt *Router) setValue(
 	})
 }
 
-
 func (rt *Router) deleteValue(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -379,7 +390,7 @@ func (rt *Router) deleteValue(
 
 	req := WriteRequest{
 		Key:     r.URL.Query().Get("key"),
-		Version: time.Now().UnixNano(),
+		Version: rt.nextVersion(),
 		Deleted: true,
 	}
 
@@ -402,37 +413,32 @@ func (rt *Router) deleteValue(
 	)
 }
 
-
 func (rt *Router) CacheHandler(
 	w http.ResponseWriter,
 	r *http.Request,
-){
+) {
 
 	switch r.Method {
 
+	case http.MethodPost:
 
-		case http.MethodPost:
+		rt.setValue(w, r)
 
-			rt.setValue(w,r)
+	case http.MethodGet:
 
+		rt.getValue(w, r)
 
-		case http.MethodGet:
+	case http.MethodDelete:
 
-			rt.getValue(w,r)
+		rt.deleteValue(w, r)
 
+	default:
 
-		case http.MethodDelete:
-
-			rt.deleteValue(w,r)
-
-
-		default:
-
-			http.Error(
-				w,
-				"method not allowed",
-				http.StatusMethodNotAllowed,
-			)
+		http.Error(
+			w,
+			"method not allowed",
+			http.StatusMethodNotAllowed,
+		)
 	}
 
 }

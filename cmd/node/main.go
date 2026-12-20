@@ -4,7 +4,9 @@ import (
 	"context"
 	"log/slog"
 	"os"
-	
+	"os/signal"
+	"syscall"
+
 	"github.com/joho/godotenv"
 
 	"dist-cache/node"
@@ -21,7 +23,8 @@ func getEnv(key, defaultValue string) string {
 func main() {
 	_ = godotenv.Load()
 
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	id := getEnv("NODE_ID", "node1")
 	address := getEnv("NODE_ADDRESS", ":8081")
@@ -38,7 +41,7 @@ func main() {
 		slog.String("address", address),
 	)
 
-	if err := n.Start(); err != nil {
+	if err := n.Start(ctx); err != nil {
 		slog.Error(
 			"node stopped",
 			slog.Any("error", err),
